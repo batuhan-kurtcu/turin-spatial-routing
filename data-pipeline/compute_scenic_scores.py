@@ -7,6 +7,7 @@ import numpy as np
 import osmnx as ox
 import pandas as pd
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.exc import SQLAlchemyError
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -35,44 +36,73 @@ DECAY_PARAMS = {
 }
 
 MAX_DECAY_RADIUS = 350.0  #upper bound of decays
+LANDMARK_IMPORT_COMMAND = "python data-pipeline/load_to_postgis.py --landmarks"
 
 #.-.-.-.-.-.-.-.-.-.-.
 #postgis data loading
 #.-.-.-.-.-.-.-.-.-.-.
 
+class ScenicDataError(RuntimeError):
+    pass
+
+
+def _empty_table(table_name):
+    return ScenicDataError(
+        f"PostGIS table {table_name} has no usable rows. "
+        f"Load the shared landmark data with {LANDMARK_IMPORT_COMMAND}."
+    )
+
+
 def load_landmarks_from_postgis(
-    engine, 
-    table_name: str = "monuments", 
-    target_crs: str = "EPSG:32632"
+    connection, table_name: str = "monuments", target_crs: str = "EPSG:32632",
 ) -> gpd.GeoDataFrame:
     """Queries landmark points from PostGIS and reprojects to EPSG:32632."""
-    with engine.connect() as conn:
-        columns = {column["name"] for column in inspect(conn).get_columns(table_name)}
-        geometry_column = "location" if "location" in columns else "geometry"
-        query = (
-            f"SELECT id, name, size_category, COALESCE(base_score, 3.0) AS base_score, "
-            f"{geometry_column} AS geometry FROM {table_name} "
-            f"WHERE {geometry_column} IS NOT NULL AND NOT ST_IsEmpty({geometry_column})"
-        )
-        gdf = gpd.read_postgis(sql=query, con=conn, geom_col="geometry", crs="EPSG:4326")
+    columns = {column["name"] for column in inspect(connection).get_columns(table_name)}
+    if not columns.intersection(("geometry", "location")):
+        raise ScenicDataError(f"PostGIS table {table_name} needs a geometry or location column.")
 
+    geometry_column = "location" if "location" in columns else "geometry"
+    query = (
+        f"SELECT id, name, size_category, COALESCE(base_score, 3.0) AS base_score, "
+        f"{geometry_column} AS geometry, ST_SRID({geometry_column}) AS srid FROM {table_name} "
+        f"WHERE {geometry_column} IS NOT NULL AND NOT ST_IsEmpty({geometry_column})"
+    )
+    gdf = gpd.read_postgis(sql=query, con=connection, geom_col="geometry", crs="EPSG:4326")
     if gdf.empty:
-        print(f" Warning: Table '{table_name}' returned zero records.")
+        raise _empty_table(table_name)
+    if gdf["name"].fillna("").str.strip().eq("").any():
+        raise ScenicDataError(f"PostGIS table {table_name} contains a landmark without a name.")
+    if not gdf["base_score"].between(0, 5).all():
+        raise ScenicDataError(f"PostGIS table {table_name} requires landmark scores between 0 and 5.")
+    if (
+        not gdf["srid"].eq(4326).all() or not gdf.geometry.geom_type.eq("Point").all()
+        or not gdf.geometry.x.between(-180, 180).all() or not gdf.geometry.y.between(-90, 90).all()
+    ):
+        raise ScenicDataError(f"PostGIS table {table_name} requires valid WGS84 point coordinates.")
     return gdf.to_crs(target_crs)
 
 
-def load_featured_streets_from_postgis(engine, table_name: str = "featured_streets") -> dict:
+def load_featured_streets_from_postgis(connection, table_name: str = "featured_streets") -> dict:
     """Queries featured streets table and returns lowercased lookup dict: {street_name: score}."""
-    with engine.connect() as conn:
-        df = pd.read_sql_query(f"SELECT name, score FROM {table_name} WHERE score IS NOT NULL", conn)
-    return {str(name).strip().lower(): float(score) for name, score in zip(df["name"], df["score"]) if name}
+    df = pd.read_sql_query(f"SELECT name, score FROM {table_name} WHERE score IS NOT NULL", connection)
+    streets = {
+        name.strip().lower(): float(score) for name, score in zip(df["name"], df["score"])
+        if isinstance(name, str) and name.strip()
+    }
+    if not streets:
+        raise _empty_table(table_name)
+    if any(not 0 <= score <= 5 for score in streets.values()):
+        raise ScenicDataError(f"PostGIS table {table_name} requires street scores between 0 and 5.")
+    return streets
 
 
-def load_featured_piazzas_from_postgis(engine, table_name: str = "featured_piazzas") -> list:
+def load_featured_piazzas_from_postgis(connection, table_name: str = "featured_piazzas") -> list:
     """Queries featured piazzas table and returns lowercased list of piazza names."""
-    with engine.connect() as conn:
-        df = pd.read_sql_query(f"SELECT name FROM {table_name}", conn)
-    return [str(name).strip().lower() for name in df["name"].dropna() if name]
+    df = pd.read_sql_query(f"SELECT name FROM {table_name}", connection)
+    piazzas = [name.strip().lower() for name in df["name"] if isinstance(name, str) and name.strip()]
+    if not piazzas:
+        raise _empty_table(table_name)
+    return piazzas
 
 #.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.
 #scenic score calc helper funcs
@@ -151,11 +181,17 @@ def compute_graph_scenic_scores(
     
     engine = create_engine(db_uri)
     
-    #fetching postgis spatial features and tables
     try:
-        landmarks_gdf = load_landmarks_from_postgis(engine, table_name="monuments")
-        featured_streets = load_featured_streets_from_postgis(engine, table_name="featured_streets")
-        featured_piazzas = load_featured_piazzas_from_postgis(engine, table_name="featured_piazzas")
+        with engine.connect() as connection:
+            connection.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+            landmarks_gdf = load_landmarks_from_postgis(connection)
+            featured_streets = load_featured_streets_from_postgis(connection)
+            featured_piazzas = load_featured_piazzas_from_postgis(connection)
+    except SQLAlchemyError as error:
+        raise ScenicDataError(
+            f"Could not read the scenic tables in PostGIS. Check the database connection and schema "
+            f"before running {LANDMARK_IMPORT_COMMAND}."
+        ) from error
     finally:
         engine.dispose()
 
@@ -229,7 +265,10 @@ if __name__ == "__main__":
     G = extract_turin_graph()
 
     print("⚙️ Step 2: Querying PostGIS and computing spatial scenic scores...")
-    G = compute_graph_scenic_scores(G)
+    try:
+        G = compute_graph_scenic_scores(G)
+    except ScenicDataError as error:
+        raise SystemExit(f"Scenic graph build stopped: {error}") from None
 
     print(f"📦 Step 3: Validating and publishing the scored graph to {SCORED_GRAPH_PATH}...")
     publish_routing_graph(G)

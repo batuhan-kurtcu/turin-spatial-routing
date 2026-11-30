@@ -1,4 +1,3 @@
-const cafeKind = document.getElementById('cafe-kind');
 const cafeStatus = document.getElementById('cafe-status');
 const cafeResults = document.getElementById('cafe-results');
 const cafeFinishButton = document.getElementById('cafe-finish');
@@ -31,15 +30,16 @@ function getCafeLocation() {
   });
 }
 
-function renderCafes(places, kind) {
+function renderCafes(places) {
   for (const place of places) {
     const item = document.createElement('li');
     const name = document.createElement('strong');
     name.textContent = place.name;
     const details = document.createElement('p');
-    const category = kind === 'coffee' ? 'Café' : place.aperitivo ? 'Aperitivo' : 'Aperitivo unconfirmed';
+    const category = place.category === 'cafe' ? 'Café' : place.category === 'bar' ? 'Bar' : 'Restaurant';
+    const aperitivo = place.aperitivo ? ' · Aperitivo confirmed' : '';
     const hours = place.hours === 'open' ? 'Expected open at arrival' : 'Hours unknown';
-    details.textContent = `${place.walking_minutes} min walk · ${category} · ${hours}`;
+    details.textContent = `${place.walking_minutes} min walk · ${category}${aperitivo} · ${hours}`;
 
     const reviews = document.createElement('a');
     const search = new URLSearchParams({
@@ -58,7 +58,6 @@ function renderCafes(places, kind) {
 async function searchCafes(nearFinish) {
   resetCafeSearch();
   const search = cafeSearch;
-  const kind = cafeKind.value;
   let origin;
   let arrivalSeconds = 0;
   let area;
@@ -85,7 +84,6 @@ async function searchCafes(nearFinish) {
   const params = new URLSearchParams({
     lat: origin.lat,
     lon: origin.lng,
-    kind,
     arrival_in_seconds: arrivalSeconds,
   });
   try {
@@ -97,12 +95,11 @@ async function searchCafes(nearFinish) {
       return;
     }
     cafeStatus.textContent = data.places.length ? area : 'No matches within an 8-minute walk.';
-    renderCafes(data.places, kind);
+    renderCafes(data.places);
   } catch {
     if (search === cafeSearch) cafeStatus.textContent = 'Could not connect to the server.';
   }
 }
 
-cafeKind.addEventListener('change', resetCafeSearch);
 document.getElementById('cafe-nearby').addEventListener('click', () => searchCafes(false));
 cafeFinishButton.addEventListener('click', () => searchCafes(true));

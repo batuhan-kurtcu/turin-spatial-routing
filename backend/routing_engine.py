@@ -3,6 +3,7 @@ import json
 import math
 import random
 from functools import lru_cache
+from time import monotonic
 from typing import Dict, Any, Tuple, Optional
 
 import networkx as nx
@@ -11,6 +12,20 @@ if __package__:
     from .walking_map import snap_route_nodes
 else:
     from walking_map import snap_route_nodes
+
+MAX_ROUTE_MINUTES = 60
+_MAX_SEARCH_STATES_PER_ATTEMPT = 25_000
+_MAX_SEARCH_STATES_PER_REQUEST = 50_000
+_MAX_SEARCH_SECONDS = 3.0
+
+
+class _SearchBudget:
+    def __init__(self):
+        self.deadline = monotonic() + _MAX_SEARCH_SECONDS
+        self.remaining_states = _MAX_SEARCH_STATES_PER_REQUEST
+
+    def exhausted(self):
+        return self.remaining_states <= 0 or monotonic() >= self.deadline
 
 #------------------------------
 
@@ -164,6 +179,13 @@ def _no_path(max_time_seconds):
     }
 
 
+def _search_limit_reached():
+    return {
+        "status": "search_limit_reached",
+        "message": "The route search reached its limit. Try a shorter walk or a different start.",
+    }
+
+
 #--------------------
 
 # Core routing engine
@@ -180,8 +202,13 @@ def find_max_scenic_path_constrained_v4(
     verbose: bool = True,
     previous_node: Any = None,
     initial_landmarks: Optional[Dict[str, float]] = None,
+    search_budget: Optional[_SearchBudget] = None,
 ) -> Dict[str, Any]:
     """Searches for a high-scoring simple path within the walking time limit."""
+    search_budget = search_budget if search_budget is not None else _SearchBudget()
+    if search_budget.exhausted():
+        return _search_limit_reached()
+
     for node, label in ((start_node, "Start"), (target_node, "Target")):
         if node not in G:
             return {"status": "error", "message": f"{label} node {node} missing from graph."}
@@ -213,8 +240,9 @@ def find_max_scenic_path_constrained_v4(
     labels = {}
     iterations = 0
 
-    while pq and iterations < 25000:
+    while pq and iterations < _MAX_SEARCH_STATES_PER_ATTEMPT and not search_budget.exhausted():
         iterations += 1
+        search_budget.remaining_states -= 1
         neg_score, elapsed, state_id, current, previous, landmarks, visited = heapq.heappop(pq)
         score = -neg_score
         if current == target_node:
@@ -258,6 +286,8 @@ def find_max_scenic_path_constrained_v4(
         best_edges.reverse()
 
     if best_edges is None:
+        if pq:
+            return _search_limit_reached()
         return _no_path(max_time_seconds)
 
     path = [start_node, *(edge[1] for edge in best_edges)]
@@ -344,7 +374,7 @@ def get_route_from_coords(
 
     if mode == "scenic":
         _, shortest_time = _route_metrics(G, edges, walking_speed)
-        dynamic_budget = max(shortest_time * 1.30, 300.0)
+        dynamic_budget = min(max(shortest_time * 1.30, 300.0), MAX_ROUTE_MINUTES * 60)
         if max_time_seconds is not None:
             dynamic_budget = min(dynamic_budget, max_time_seconds)
         result = find_max_scenic_path_constrained_v4(
@@ -377,6 +407,7 @@ def generate_scenic_loops(
     coordinate_graph: Optional[nx.Graph] = None,
     coverage_bounds=None,
 ) -> Dict[str, Any]:
+    search_budget = _SearchBudget()
     G_deg = _coordinate_graph(G, coordinate_graph)
     (start_node,) = snap_route_nodes(G_deg, (("start", start_lat, start_lon),), coverage_bounds)
     max_time_seconds = max_time_minutes * 60.0
@@ -387,21 +418,31 @@ def generate_scenic_loops(
         G, start_node, cutoff=outbound_budget * walking_speed_mps, weight="length"
     )
 
-    # 2. Pick candidate pivots away from origin
+    # Try the usual pivots first, then closer ones if no full loop was found.
     candidates = [
-        node for node, distance in distances.items()
-        if distance >= 250 and (
+        node for node in distances
+        if node != start_node and (
             component_map is None or component_map.get(node) == component_map.get(start_node)
         )
     ]
-    candidates.sort(key=lambda node: _candidate_score(G, node), reverse=True)
-
-    for pivot in candidates[:5]:
+    primary = heapq.nlargest(
+        5, (node for node in candidates if distances[node] >= 250), key=lambda node: _candidate_score(G, node),
+    )
+    nearby = heapq.nlargest(
+        5, (node for node in candidates if distances[node] < 250),
+        key=lambda node: (distances[node], _candidate_score(G, node)),
+    )
+    limited = False
+    for pivot in primary + nearby:
+        if search_budget.exhausted():
+            return _search_limit_reached()
         # 3. Outbound search
         outbound = find_max_scenic_path_constrained_v4(
-            G, start_node, pivot, outbound_budget, walking_speed_mps, component_map, verbose=False
+            G, start_node, pivot, outbound_budget, walking_speed_mps, component_map, verbose=False,
+            search_budget=search_budget,
         )
         if outbound["status"] != "success":
+            limited |= outbound["status"] == "search_limit_reached"
             continue
 
         # 4. Exclude outbound edges to prevent overlap
@@ -414,16 +455,20 @@ def generate_scenic_loops(
             return_graph, pivot, start_node, max_time_seconds - outbound["time_seconds"],
             walking_speed_mps, verbose=False, previous_node=outbound["path"][-2],
             initial_landmarks=outbound["landmark_bonuses"],
+            search_budget=search_budget,
         )
+        limited |= inbound["status"] == "search_limit_reached"
         if inbound["status"] == "success":
             edges = outbound["edges"] + inbound["edges"]
             summary = _route_summary(G, G_deg, start_node, edges, walking_speed_mps)
             if summary["time_seconds"] <= max_time_seconds:
                 return {"status": "success", "mode": "scenic_loop", "loops": [summary]}
 
+    if limited:
+        return _search_limit_reached()
     return {
         "status": "no_path_found",
-        "message": "No non-overlapping loop found within the time limit.",
+        "message": "We couldn't find a loop for those settings. Try a different start or duration.",
     }
 
 
@@ -438,6 +483,7 @@ def generate_random_scenic_walk(
     coverage_bounds=None,
 ) -> Dict[str, Any]:
     """Generates a random one-way scenic walk terminating at a scenic target node."""
+    search_budget = _SearchBudget()
     G_deg = _coordinate_graph(G, coordinate_graph)
     (start_node,) = snap_route_nodes(G_deg, (("start", start_lat, start_lon),), coverage_bounds)
     max_time_seconds = max_time_minutes * 60.0
@@ -457,13 +503,20 @@ def generate_random_scenic_walk(
     random.shuffle(targets)
 
     # 3. Compute scenic path to selected random target
+    limited = False
     for target in targets:
+        if search_budget.exhausted():
+            return _search_limit_reached()
         result = find_max_scenic_path_constrained_v4(
-            G, start_node, target, max_time_seconds, walking_speed_mps, component_map, verbose=False
+            G, start_node, target, max_time_seconds, walking_speed_mps, component_map, verbose=False,
+            search_budget=search_budget,
         )
         if result["status"] == "success":
             summary = _route_summary(G, G_deg, start_node, result["edges"], walking_speed_mps)
             return {"status": "success", "mode": "random_scenic_walk", **summary}
+        limited |= result["status"] == "search_limit_reached"
+    if limited:
+        return _search_limit_reached()
     return _no_path(max_time_seconds)
 
 
