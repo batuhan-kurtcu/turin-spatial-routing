@@ -1,11 +1,12 @@
 #import json
+import json
 import os
 import geopandas as gpd
 import networkx as nx
 import numpy as np
 import osmnx as ox
 import pandas as pd
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -45,51 +46,33 @@ def load_landmarks_from_postgis(
     target_crs: str = "EPSG:32632"
 ) -> gpd.GeoDataFrame:
     """Queries landmark points from PostGIS and reprojects to EPSG:32632."""
-    try:
-        query = f"SELECT id, name, size_category, base_score, geometry FROM {table_name};"
-        with engine.connect() as conn:
-            gdf = gpd.read_postgis(sql=query, con=conn, geom_col="geometry", crs="EPSG:4326")
-        
-        if gdf.empty:
-            print(f" Warning: Table '{table_name}' returned zero records.")
-            return gpd.GeoDataFrame(
-                columns=["id", "name", "size_category", "base_score", "geometry"], 
-                crs=target_crs
-            )
-        return gdf.to_crs(target_crs)
-    except Exception as e:
-        print(f" Could not load '{table_name}' table from PostGIS: {e}")
-        return gpd.GeoDataFrame(
-            columns=["id", "name", "size_category", "base_score", "geometry"], 
-            crs=target_crs
+    with engine.connect() as conn:
+        columns = {column["name"] for column in inspect(conn).get_columns(table_name)}
+        geometry_column = "location" if "location" in columns else "geometry"
+        query = (
+            f"SELECT id, name, size_category, COALESCE(base_score, 3.0) AS base_score, "
+            f"{geometry_column} AS geometry FROM {table_name} "
+            f"WHERE {geometry_column} IS NOT NULL AND NOT ST_IsEmpty({geometry_column})"
         )
+        gdf = gpd.read_postgis(sql=query, con=conn, geom_col="geometry", crs="EPSG:4326")
+
+    if gdf.empty:
+        print(f" Warning: Table '{table_name}' returned zero records.")
+    return gdf.to_crs(target_crs)
 
 
 def load_featured_streets_from_postgis(engine, table_name: str = "featured_streets") -> dict:
     """Queries featured streets table and returns lowercased lookup dict: {street_name: score}."""
-    try:
-        with engine.connect() as conn:
-            df = pd.read_sql_query(f"SELECT name, score FROM {table_name};", conn)
-        if df.empty:
-            return {}
-        
-        return {str(name).strip().lower(): float(score) for name, score in zip(df["name"], df["score"]) if name}
-    except Exception as e:
-        print(f" Could not load '{table_name}' table from PostGIS: {e}")
-        return {}
+    with engine.connect() as conn:
+        df = pd.read_sql_query(f"SELECT name, score FROM {table_name} WHERE score IS NOT NULL", conn)
+    return {str(name).strip().lower(): float(score) for name, score in zip(df["name"], df["score"]) if name}
 
 
 def load_featured_piazzas_from_postgis(engine, table_name: str = "featured_piazzas") -> list:
     """Queries featured piazzas table and returns lowercased list of piazza names."""
-    try:
-        with engine.connect() as conn:
-            df = pd.read_sql_query(f"SELECT name FROM {table_name};", conn)
-        if df.empty:
-            return []
-        return [str(name).strip().lower() for name in df["name"].dropna() if name]
-    except Exception as e:
-        print(f" Could not load '{table_name}' table from PostGIS: {e}")
-        return []
+    with engine.connect() as conn:
+        df = pd.read_sql_query(f"SELECT name FROM {table_name}", conn)
+    return [str(name).strip().lower() for name in df["name"].dropna() if name]
 
 #.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.
 #scenic score calc helper funcs
@@ -106,10 +89,9 @@ def clean_street_name(name_attr) -> str:
     return str(name_attr).strip().lower()
 
 
-def calculate_landmark_boost_spatial(edge_geom, landmarks_gdf: gpd.GeoDataFrame) -> float:
-    """Calculates landmark boost using spatial indexing (sindex) for fast candidate lookup."""
-    if landmarks_gdf.empty or edge_geom is None:
-        return 0.0
+def calculate_landmark_contributions(edge_geom, landmarks_gdf: gpd.GeoDataFrame) -> dict[str, float]:
+    if landmarks_gdf.empty or edge_geom is None or edge_geom.is_empty:
+        return {}
 
     #bounding box query using spatial index (O(log L) search)
     minx, miny, maxx, maxy = edge_geom.bounds
@@ -120,12 +102,12 @@ def calculate_landmark_boost_spatial(edge_geom, landmarks_gdf: gpd.GeoDataFrame)
     )
 
     if not possible_matches_idx:
-        return 0.0
+        return {}
 
     candidate_landmarks = landmarks_gdf.iloc[possible_matches_idx]
 
     #computing exponential decay for candidate landmarks inside bounding box
-    total_boost = 0.0
+    contributions = {}
     for _, lm in candidate_landmarks.iterrows():
         dist = edge_geom.distance(lm.geometry)  #exact distance in EPSG:32632 coordinate system meters
         size_cat = lm.get("size_category", "medium")
@@ -133,11 +115,17 @@ def calculate_landmark_boost_spatial(edge_geom, landmarks_gdf: gpd.GeoDataFrame)
 
         if dist <= params["max_dist"]:
             base_s = lm.get("base_score", 3.0)
-            contribution = (base_s / 5.0) * np.exp(-params["lambda"] * dist)
-            total_boost += contribution
+            contribution = min(1.0, max(0.0, float(base_s) / 5.0)) * np.exp(-params["lambda"] * dist)
+            if contribution > 0.0:
+                contributions[str(lm["id"])] = float(contribution)
 
+    return contributions
+
+
+def calculate_landmark_boost_spatial(edge_geom, landmarks_gdf: gpd.GeoDataFrame) -> float:
+    """Calculates landmark boost using spatial indexing (sindex) for fast candidate lookup."""
     #capping maximum landmark contribution at 2.5 because why not?
-    return min(2.5, total_boost)
+    return min(2.5, sum(calculate_landmark_contributions(edge_geom, landmarks_gdf).values()))
 
 
 def calculate_final_score_headroom(base_score: float, lm_boost: float, cafe_boost: float) -> float:
@@ -164,9 +152,12 @@ def compute_graph_scenic_scores(
     engine = create_engine(db_uri)
     
     #fetching postgis spatial features and tables
-    landmarks_gdf = load_landmarks_from_postgis(engine, table_name="monuments")
-    featured_streets = load_featured_streets_from_postgis(engine, table_name="featured_streets")
-    featured_piazzas = load_featured_piazzas_from_postgis(engine, table_name="featured_piazzas")
+    try:
+        landmarks_gdf = load_landmarks_from_postgis(engine, table_name="monuments")
+        featured_streets = load_featured_streets_from_postgis(engine, table_name="featured_streets")
+        featured_piazzas = load_featured_piazzas_from_postgis(engine, table_name="featured_piazzas")
+    finally:
+        engine.dispose()
 
     print(f" Loaded {len(landmarks_gdf)} monuments, {len(featured_streets)} featured streets, and {len(featured_piazzas)} featured piazzas.")
 
@@ -209,20 +200,22 @@ def compute_graph_scenic_scores(
             cafe_boost = min(0.5, len(nearby_cafes) * 0.10)
 
         #spatial indexed landmark proximity boost
-        lm_boost = calculate_landmark_boost_spatial(geom, landmarks_gdf)
+        landmark_bonuses = calculate_landmark_contributions(geom, landmarks_gdf)
+        lm_boost = min(2.5, sum(landmark_bonuses.values()))
 
         #additive headroom strat
         final_score = calculate_final_score_headroom(base_score, lm_boost, cafe_boost)
 
         #attaching graph attributes
         data["scenic_score"] = final_score
+        data["street_scenic_score"] = calculate_final_score_headroom(base_score, 0.0, cafe_boost)
+        data["landmark_bonuses"] = json.dumps(landmark_bonuses, separators=(",", ":"))
         data["weighted_scenic_len"] = final_score * length
         
         #pathfinder cost: higher score = lower edge weight 
         #0.1 is used just to save us from the 0 case
         data["scenic_cost"] = length / max(0.1, final_score)
 
-    engine.dispose()
     print(" Scenic scoring across PostGIS tables completed successfully.")
     return G
 
