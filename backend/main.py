@@ -10,14 +10,16 @@ if __package__:
     from .cafe_finder import find_cafes, load_cafe_index
     from .graph_artifact import GraphArtifactError, load_routing_graph
     from .routing_engine import (
-        build_component_map, generate_random_scenic_walk, generate_scenic_loops, get_route_from_coords,
+        MAX_ROUTE_MINUTES, build_component_map, generate_random_scenic_walk, generate_scenic_loops,
+        get_route_from_coords,
     )
     from .walking_map import TURIN_BOUNDS, OutsideCoverage
 else:
     from cafe_finder import find_cafes, load_cafe_index
     from graph_artifact import GraphArtifactError, load_routing_graph
     from routing_engine import (
-        build_component_map, generate_random_scenic_walk, generate_scenic_loops, get_route_from_coords,
+        MAX_ROUTE_MINUTES, build_component_map, generate_random_scenic_walk, generate_scenic_loops,
+        get_route_from_coords,
     )
     from walking_map import TURIN_BOUNDS, OutsideCoverage
 
@@ -62,8 +64,10 @@ def _duration(name, default=None, seconds_per_unit=1):
     value = _number(name, default)
     if value <= 0:
         raise BadRequest(f"{name} must be greater than zero.")
-    if not math.isfinite(value * seconds_per_unit):
-        raise BadRequest(f"{name} is too large.")
+    max_value = MAX_ROUTE_MINUTES * 60 // seconds_per_unit
+    if value > max_value:
+        unit = "minutes" if seconds_per_unit == 60 else "seconds"
+        raise BadRequest(f"{name} must be at most {max_value} {unit}.")
     return value
 
 
@@ -149,9 +153,9 @@ def get_random_scenic_walk():
 @app.get("/api/cafes")
 def get_cafes():
     lat, lon = _coordinates("lat", "lon")
-    kind = request.args.get("kind", "coffee")
-    if kind not in ("coffee", "aperitivo"):
-        raise BadRequest("kind must be coffee or aperitivo.")
+    kind = request.args.get("kind", "mixed")
+    if kind not in ("mixed", "coffee", "aperitivo"):
+        raise BadRequest("kind must be mixed, coffee or aperitivo.")
     arrival_seconds = _number("arrival_in_seconds", 0)
     if arrival_seconds < 0:
         raise BadRequest("arrival_in_seconds must be at least zero.")

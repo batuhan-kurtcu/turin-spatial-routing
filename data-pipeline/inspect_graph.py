@@ -1,109 +1,64 @@
-import os
+import sys
 import webbrowser
+from html import escape
+from pathlib import Path
+
 import folium
 import osmnx as ox
-from pyrosm import OSM
 
-from compute_scenic_scores import compute_graph_scenic_scores
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PBF_PATH = os.path.join(BASE_DIR, "nord-ovest-latest.osm.pbf")
-BBOX_PYROSM = [7.6650, 45.0580, 7.6980, 45.0800]
+from backend.graph_artifact import SCORED_GRAPH_PATH, load_routing_graph
 
-#Note: everystep will be printed to inform us the specific point where the problem occurs
+INSPECTION_MAP_PATH = ROOT / "data" / "turin_edges_inspector.html"
+
 
 def get_score_color(score: float) -> str:
     """Maps a 1.0 - 5.0 scenic score to a color hex code."""
     if score >= 4.5:
-        return "#FFD700"  
-    elif score >= 3.5:
-        return "#2ECC71"  
-    elif score >= 2.5:
-        return "#3498DB"   
-    return  "#BDC3C7"  
-      
+        return "#FFD700"
+    if score >= 3.5:
+        return "#2ECC71"
+    if score >= 2.5:
+        return "#3498DB"
+    return "#BDC3C7"
 
 
-def generate_inspection_map():
-    print("1. Extracting raw network from PBF...")
-    osm = OSM(PBF_PATH, bounding_box=BBOX_PYROSM)
-    nodes_gdf, edges_gdf = osm.get_network(network_type="walking", nodes=True)
-
-    print("2. Formatting GeoDataFrames for OSMnx...")
-    nodes_gdf["x"] = nodes_gdf.geometry.x
-    nodes_gdf["y"] = nodes_gdf.geometry.y
-
-    for col in nodes_gdf.columns:
-        if nodes_gdf[col].apply(lambda v: isinstance(v, (dict, list))).any():
-            nodes_gdf[col] = nodes_gdf[col].astype(str)
-
-    if "id" in nodes_gdf.columns:
-        nodes_gdf = nodes_gdf.set_index("id")
-
-    if "u" in edges_gdf.columns and "v" in edges_gdf.columns:
-        if "key" not in edges_gdf.columns:
-            edges_gdf["key"] = 0
-        edges_gdf = edges_gdf.set_index(["u", "v", "key"])
-
-    print("3. Converting GeoDataFrames to OSMnx graph...")
-    G = ox.graph_from_gdfs(nodes_gdf, edges_gdf)
-    G.graph["crs"] = "EPSG:4326"
-
-    print("4. Projecting graph to metric CRS (EPSG:32632)...")
-    G_projected = ox.project_graph(G, to_crs="EPSG:32632")
-
-    print("5. Step A: Simplifying straight-line geometry nodes...")
-    G_simple = ox.simplify_graph(G_projected)
+def _display_tag(value, default):
+    if isinstance(value, list):
+        value = next((item for item in value if isinstance(item, str) and item.strip()), None)
+    return escape(value) if isinstance(value, str) and value.strip() else default
 
 
-    print(
-        "6. Step B: Consolidating complex multi-node intersections (15m tolerance)..."
-    )
-    G_consolidated = ox.consolidate_intersections(
-        G_simple, rebuild_graph=True, tolerance=15, dead_ends=False
-    )
+def generate_inspection_map(output_path=INSPECTION_MAP_PATH, *, graph_path=SCORED_GRAPH_PATH):
+    """Render the same published walking graph and fallback used by Flask."""
+    graph, geographic_graph = load_routing_graph(graph_path)
+    nodes, edges = ox.graph_to_gdfs(geographic_graph)
+    print(f"Inspecting {graph.number_of_nodes():,} nodes and {graph.number_of_edges():,} edges.")
 
-    print("7. Computing 1.0 - 5.0 scenic scores using compute_scenic_scores.py...")
-    G_scored = compute_graph_scenic_scores(G_consolidated)
+    edges = edges.reindex(columns=["name", "highway", "scenic_score", "geometry"]).reset_index()
+    edges["name"] = edges["name"].map(lambda value: _display_tag(value, "Unnamed Street"))
+    edges["highway"] = edges["highway"].map(lambda value: _display_tag(value, "N/A"))
+    edges["scenic_score"] = edges["scenic_score"].astype(float)
+    edges["edge"] = [f"{u} → {v} (key {key})" for u, v, key in zip(edges["u"], edges["v"], edges["key"])]
 
-    print("8. Reprojecting back to WGS84 for map display...")
-    G_latlon = ox.project_graph(G_scored, to_crs="EPSG:4326")
-    nodes_simple, edges_simple = ox.graph_to_gdfs(G_latlon)
-
-    # removing parallel duplicate edges (walking paths)
-    def extract_scalar(val, default):
-        if isinstance(val, list):
-            return val[0] if val else default
-        return val if val is not None else default
-
-    edges_simple["scenic_score_clean"] = edges_simple["scenic_score"].apply(lambda v: float(extract_scalar(v, 1.0)))
-    edges_simple["name_clean"] = edges_simple["name"].apply(lambda v: str(extract_scalar(v, "Unnamed Street")))
-    edges_simple["highway_clean"] = edges_simple["highway"].apply(lambda v: str(extract_scalar(v, "N/A")))
-
-
-    #discarding duplicate entries
-    edges_unique = edges_simple.reset_index()
-    if "u" in edges_unique.columns and "v" in edges_unique.columns:
-        edges_unique = edges_unique.drop_duplicates(subset=["u", "v"])
-
-    print("9. Building Folium map...")
-    m = folium.Map(location=[45.0690, 7.6815], zoom_start=15, tiles="OpenStreetMap")
-
-
+    inspection_map = folium.Map(location=[45.0690, 7.6815], zoom_start=15, tiles="OpenStreetMap")
     folium.GeoJson(
-        edges_unique[["name_clean", "highway_clean", "scenic_score_clean", "geometry"]],
+        edges[["name", "highway", "scenic_score", "edge", "geometry"]],
         tooltip=folium.GeoJsonTooltip(
-            fields=["name_clean", "highway_clean", "scenic_score_clean"],
-            aliases=["Street:", "Type:", "Scenic Score:"]
+            fields=["name", "highway", "scenic_score", "edge"],
+            aliases=["Street:", "Type:", "Scenic Score:", "Edge:"],
         ),
         style_function=lambda feature: {
-            "color": get_score_color(feature["properties"]["scenic_score_clean"]),
-            "weight": 3.5 if feature["properties"]["scenic_score_clean"] >= 3.5 else 2.0,
+            "color": get_score_color(feature["properties"]["scenic_score"]),
+            "weight": 3.5 if feature["properties"]["scenic_score"] >= 3.5 else 2.0,
             "opacity": 0.85,
         },
-    ).add_to(m)
+    ).add_to(inspection_map)
 
-    for _, node in nodes_simple.iterrows():
+    for node_id, node in nodes.iterrows():
         folium.CircleMarker(
             location=[node.geometry.y, node.geometry.x],
             radius=1.5,
@@ -111,12 +66,11 @@ def generate_inspection_map():
             fill=True,
             fill_color="#e74c3c",
             fill_opacity=0.6,
-            tooltip=f"Node ID: {node.get('osmid', 'N/A')}",
-        ).add_to(m)
+            tooltip=f"Node ID: {node_id}",
+        ).add_to(inspection_map)
 
-    #adding visual color key legend to the map
     legend_html = """
-     <div style="position: fixed; bottom: 30px; left: 30px; width: 190px; height: 135px; 
+     <div style="position: fixed; bottom: 30px; left: 30px; width: 190px; height: 135px;
                  border:2px solid grey; z-index:9999; font-size:13px; background-color:white;
                  padding: 10px; border-radius: 5px; opacity: 0.9;">
      <b>Scenic Score Ratings</b><br>
@@ -126,17 +80,13 @@ def generate_inspection_map():
      <i style="background:#BDC3C7; width:12px; height:12px; float:left; margin-right:8px; margin-top:3px;"></i> 1.0 - 2.4 (Standard)<br>
      </div>
      """
-    m.get_root().html.add_child(folium.Element(legend_html))
-
-    output_path = os.path.join(BASE_DIR, "data", "turin_edges_inspector.html")
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    m.save(output_path)
-    print(f"Clean consolidated inspection map saved to: {output_path}")
-
-    #opening local server URL directly
-    #make sure to start:  python -m http.server 8000 on another terminal
-    webbrowser.open("http://localhost:8000/data/turin_edges_inspector.html")
+    inspection_map.get_root().html.add_child(folium.Element(legend_html))
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    inspection_map.save(output_path)
+    print(f"Inspection map saved to {output_path}")
+    return output_path
 
 
 if __name__ == "__main__":
-    generate_inspection_map()
+    webbrowser.open(generate_inspection_map().resolve().as_uri())

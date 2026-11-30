@@ -1,12 +1,15 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import networkx as nx
 
-from backend.cafe_finder import load_cafe_index
+from backend.cafe_finder import Cafe, _parse_hours, find_cafes, load_cafe_index
 from backend.graph_artifact import GraphArtifactError, load_routing_graph, publish_routing_graph
+from backend.routing_engine import generate_scenic_loops
 from backend.walking_map import OutsideCoverage, TURIN_BOUNDS, is_public_walkway, snap_route_nodes
 
 
@@ -36,6 +39,77 @@ class WalkingCoverageTests(unittest.TestCase):
         self.assertFalse(is_public_walkway("yes", "no"))
         self.assertFalse(is_public_walkway("permit", None))
         self.assertFalse(is_public_walkway("permit", "['yes', nan]"))
+
+
+class ScenicLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.graph = nx.MultiDiGraph(crs="EPSG:4326")
+        for node, (lon, lat) in enumerate(
+            [(7.680, 45.068), (7.681, 45.068), (7.681, 45.069), (7.680, 45.069)]
+        ):
+            self.graph.add_node(node, x=lon, y=lat)
+        for node in self.graph:
+            neighbor = (node + 1) % len(self.graph)
+            self.graph.add_edge(node, neighbor, length=100, scenic_score=2)
+            self.graph.add_edge(neighbor, node, length=100, scenic_score=2)
+
+    def test_shorter_pivots_find_loop_when_all_nodes_are_within_250_meters(self):
+        result = generate_scenic_loops(self.graph, 45.068, 7.680, 15)
+        self.assertEqual(result["status"], "success")
+        loop = result["loops"][0]
+        self.assertEqual(loop["distance_km"], 0.4)
+        self.assertEqual(loop["coordinates"][0], loop["coordinates"][-1])
+        self.assertLess(loop["time_seconds"], 15 * 60)
+
+    def test_loop_does_not_treat_retracing_one_edge_as_a_fallback(self):
+        graph = self.graph.subgraph([0, 1])
+        result = generate_scenic_loops(graph, 45.068, 7.680, 15)
+        self.assertEqual(result["status"], "no_path_found")
+
+    def test_outbound_and_return_share_one_search_allowance(self):
+        with patch("backend.routing_engine._MAX_SEARCH_STATES_PER_REQUEST", 1):
+            result = generate_scenic_loops(self.graph, 45.068, 7.680, 15)
+        self.assertEqual(result["status"], "search_limit_reached")
+
+
+class MixedCafeTests(unittest.TestCase):
+    def setUp(self):
+        self.graph = walking_graph()
+        self.graph.add_node(3, x=7.686, y=45.068)
+        self.graph.add_edge(1, 3, length=590, scenic_score=2)
+        always_open = _parse_hours("24/7")
+        self.index = {
+            1: [
+                Cafe("Closest café", "cafe", False, 45.068, 7.680, always_open, 20),
+                Cafe("Second café", "cafe", False, 45.068, 7.680, always_open, 40),
+                Cafe("Third café", "cafe", False, 45.068, 7.680, always_open, 60),
+                Cafe("Closed bar", "bar", True, 45.068, 7.680, _parse_hours("off"), 10),
+            ],
+            3: [
+                Cafe("Within range", "bar", False, 45.068, 7.686, None, 10),
+                Cafe("Beyond range", "bar", True, 45.068, 7.686, always_open, 20),
+            ],
+        }
+
+    def find_places(self, kind):
+        departure = datetime(2026, 11, 30, 11, tzinfo=timezone.utc)
+        return find_cafes(self.graph, self.graph, self.index, 45.068, 7.680, kind, departure)
+
+    def test_best_bar_earns_a_slot_and_keeps_its_rank(self):
+        places = self.find_places("mixed")
+        self.assertEqual([place["name"] for place in places], ["Closest café", "Second café", "Within range"])
+        self.assertEqual(places[-1]["walking_minutes"], 8)
+        self.assertEqual(places[-1]["hours"], "unknown")
+        self.assertNotIn("score", places[-1])
+
+    def test_three_cafes_can_fill_the_list_when_no_bar_qualifies(self):
+        self.index[3].pop(0)
+        places = self.find_places("mixed")
+        self.assertEqual([place["category"] for place in places], ["cafe", "cafe", "cafe"])
+
+    def test_explicit_coffee_filter_still_works(self):
+        places = self.find_places("coffee")
+        self.assertEqual([place["category"] for place in places], ["cafe", "cafe", "cafe"])
 
 
 class DataRecoveryTests(unittest.TestCase):

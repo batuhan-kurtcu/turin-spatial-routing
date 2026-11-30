@@ -111,7 +111,11 @@ def find_cafes(graph, coordinate_graph, index, lat, lon, kind, departure):
     ranked = []
     for node, distance in reachable.items():
         for cafe in index.get(node, ()):
-            if kind == "coffee":
+            if kind == "mixed":
+                if cafe.category not in ("cafe", "bar") and not (cafe.category == "restaurant" and cafe.aperitivo):
+                    continue
+                match_points = 3
+            elif kind == "coffee":
                 if cafe.category != "cafe":
                     continue
                 match_points = 3
@@ -142,4 +146,22 @@ def find_cafes(graph, coordinate_graph, index, lat, lon, kind, departure):
             }))
 
     ranked.sort(key=lambda entry: entry[0])
-    return [result for _, result in ranked[:3]]
+    if kind != "mixed":
+        return [result for _, result in ranked[:3]]
+
+    best_by_category = {}
+    for position, (_, place) in enumerate(ranked):
+        if place["category"] in ("cafe", "bar"):
+            best_by_category.setdefault(place["category"], position)
+        if len(best_by_category) == 2:
+            break
+
+    if len(best_by_category) < 2:
+        return [result for _, result in ranked[:3]]
+
+    selected = set(best_by_category.values())
+    for position in range(len(ranked)):
+        if len(selected) == 3:
+            break
+        selected.add(position)
+    return [ranked[position][1] for position in sorted(selected)]
