@@ -1,3 +1,5 @@
+BEGIN;
+
 -- Create database and extension
 CREATE EXTENSION IF NOT EXISTS postgis;
 
@@ -24,7 +26,11 @@ CREATE TABLE IF NOT EXISTS featured_piazzas (
 
 -- Seed Data
 -- used EWKT syntax as we its the standard dbeaver syntax
-INSERT INTO public.monuments ("name",category,size_category,base_score,"location") VALUES
+LOCK TABLE public.monuments IN SHARE ROW EXCLUSIVE MODE;
+
+INSERT INTO public.monuments ("name",category,size_category,base_score,"location")
+SELECT seed.name, seed.category, seed.size_category, seed.base_score, seed.location
+FROM (VALUES
 	 ('Mole Antonelliana','monument','large',5.0,'SRID=4326;POINT (7.6931 45.0689)'::public.geometry),
 	 ('Palazzo Madama','historic_building','large',4.8,'SRID=4326;POINT (7.6857 45.0709)'::public.geometry),
 	 ('Palazzo Reale','historic_building','large',4.8,'SRID=4326;POINT (7.686 45.0722)'::public.geometry),
@@ -33,8 +39,12 @@ INSERT INTO public.monuments ("name",category,size_category,base_score,"location
 	 ('Castello del Valentino','castle','large',5.0,'SRID=4326;POINT (7.686911 45.054053)'::public.geometry),
 	 ('Ponte Umberto I','bridge','large',4.5,'SRID=4326;POINT (7.692007 45.058032)'::public.geometry),
 	 ('Galleria Subalpina','arcade','medium',5.0,'SRID=4326;POINT (7.686 45.0694)'::public.geometry),
-	 ('Monumento a Emanuele Filiberto','statue','small',5.0,'SRID=4326;POINT (7.6825 45.0664)'::public.geometry);
-ON CONFLICT DO NOTHING;
+	 ('Monumento a Emanuele Filiberto','statue','small',5.0,'SRID=4326;POINT (7.6825 45.0664)'::public.geometry)
+) AS seed(name, category, size_category, base_score, location)
+WHERE NOT EXISTS (
+    SELECT 1 FROM public.monuments AS existing
+    WHERE existing.name = seed.name
+);
 
 INSERT INTO featured_streets (name, score) VALUES
 ('Via Po', 4.8),
@@ -51,4 +61,4 @@ INSERT INTO featured_piazzas (name) VALUES
 ('Piazza Carignano')
 ON CONFLICT (name) DO NOTHING;
 
-
+COMMIT;

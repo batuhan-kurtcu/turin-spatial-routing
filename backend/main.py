@@ -1,78 +1,152 @@
-from flask import Flask, jsonify, request
-from flask_cors import CORS
+import math
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
 import osmnx as ox
-from routing_engine import build_component_map, get_route_from_coords, generate_scenic_loops, generate_random_scenic_walk
+from flask import Flask, jsonify, request
+from werkzeug.exceptions import BadRequest
 
-app = Flask(__name__)
-CORS(app)
+if __package__:
+    from .cafe_finder import find_cafes, load_cafe_index
+    from .routing_engine import (
+        build_component_map, generate_random_scenic_walk, generate_scenic_loops, get_route_from_coords,
+    )
+else:
+    from cafe_finder import find_cafes, load_cafe_index
+    from routing_engine import (
+        build_component_map, generate_random_scenic_walk, generate_scenic_loops, get_route_from_coords,
+    )
 
-GRAPH_PATH = "data/turin_scenic_scored.graphml"
+ROOT = Path(__file__).resolve().parents[1]
+app = Flask(__name__, static_folder=str(ROOT / "frontend"), static_url_path="")
+
+GRAPH_PATH = ROOT / "data" / "turin_scenic_scored.graphml"
 
 print("📦 Loading pre-scored graph from disk...")
 G = ox.load_graphml(GRAPH_PATH)
+G_DEG = G if G.graph.get("crs") == "EPSG:4326" else ox.project_graph(G, to_crs="EPSG:4326")
 component_map = build_component_map(G)
+cafe_index = load_cafe_index(ROOT / "data" / "turin_cafes.geojson", G_DEG)
 print("🚀 Server ready!")
+
+
+def _number(name, default=None):
+    raw = request.args.get(name, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise BadRequest(f"{name} must be a number.") from None
+    if not math.isfinite(value):
+        raise BadRequest(f"{name} must be a finite number.")
+    return value
+
+
+def _coordinates(lat_arg, lon_arg):
+    lat, lon = _number(lat_arg), _number(lon_arg)
+    if not -90.0 <= lat <= 90.0:
+        raise BadRequest(f"{lat_arg} must be between -90 and 90.")
+    if not -180.0 <= lon <= 180.0:
+        raise BadRequest(f"{lon_arg} must be between -180 and 180.")
+    return lat, lon
+
+
+def _duration(name, default=None, seconds_per_unit=1):
+    if name not in request.args and default is None:
+        return None
+    value = _number(name, default)
+    if value <= 0:
+        raise BadRequest(f"{name} must be greater than zero.")
+    if not math.isfinite(value * seconds_per_unit):
+        raise BadRequest(f"{name} is too large.")
+    return value
+
+
+@app.errorhandler(BadRequest)
+def bad_request(error):
+    return jsonify({"status": "error", "message": error.description}), 400
+
+
+@app.errorhandler(500)
+def internal_error(_error):
+    return jsonify({"status": "error", "message": "The routing server encountered an error."}), 500
+
+
+@app.get("/")
+def index():
+    return app.send_static_file("index.html")
 
 
 @app.route("/api/route", methods=["GET"])
 def compute_route():
-    try:
-        start_lat = float(request.args.get("start_lat"))
-        start_lon = float(request.args.get("start_lon"))
-        end_lat = float(request.args.get("end_lat"))
-        end_lon = float(request.args.get("end_lon"))
-        mode = request.args.get("mode", "scenic")
-        max_time = float(request.args.get("max_time_seconds", 1800.0))
+    start_lat, start_lon = _coordinates("start_lat", "start_lon")
+    end_lat, end_lon = _coordinates("end_lat", "end_lon")
+    mode = request.args.get("mode", "scenic")
+    if mode not in ("scenic", "shortest"):
+        raise BadRequest("mode must be scenic or shortest.")
 
-        result = get_route_from_coords(
-            G=G,
-            start_lat=start_lat,
-            start_lon=start_lon,
-            end_lat=end_lat,
-            end_lon=end_lon,
-            max_time_seconds=max_time,
-            mode=mode,
-            component_map=component_map,
-        )
+    result = get_route_from_coords(
+        G=G,
+        start_lat=start_lat,
+        start_lon=start_lon,
+        end_lat=end_lat,
+        end_lon=end_lon,
+        max_time_seconds=_duration("max_time_seconds"),
+        mode=mode,
+        component_map=component_map,
+        coordinate_graph=G_DEG,
+    )
+    return jsonify(result)
 
-        return jsonify(result)
-
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 400
 
 @app.route("/api/scenic-loop", methods=["GET"])
 def get_scenic_loop():
-    start_lat = float(request.args.get("lat"))
-    start_lon = float(request.args.get("lon"))
-    max_time_min = float(request.args.get("max_time", 30))
-
+    start_lat, start_lon = _coordinates("lat", "lon")
     result = generate_scenic_loops(
         G=G,
         start_lat=start_lat,
         start_lon=start_lon,
-        max_time_minutes=max_time_min,
+        max_time_minutes=_duration("max_time", 30.0, seconds_per_unit=60),
         component_map=component_map,
+        coordinate_graph=G_DEG,
     )
     return jsonify(result)
-@app.route('/api/random-scenic-walk', methods=['GET'])
+
+
+@app.route("/api/random-scenic-walk", methods=["GET"])
 def get_random_scenic_walk():
+    start_lat, start_lon = _coordinates("lat", "lon")
+    result = generate_random_scenic_walk(
+        G=G,
+        start_lat=start_lat,
+        start_lon=start_lon,
+        max_time_minutes=_duration("max_time", 30.0, seconds_per_unit=60),
+        component_map=component_map,
+        coordinate_graph=G_DEG,
+    )
+    return jsonify(result)
+
+
+@app.get("/api/cafes")
+def get_cafes():
+    lat, lon = _coordinates("lat", "lon")
+    kind = request.args.get("kind", "coffee")
+    if kind not in ("coffee", "aperitivo"):
+        raise BadRequest("kind must be coffee or aperitivo.")
+    arrival_seconds = _number("arrival_in_seconds", 0)
+    if arrival_seconds < 0:
+        raise BadRequest("arrival_in_seconds must be at least zero.")
+    if cafe_index is None:
+        return jsonify({"status": "error", "message": "The café catalogue is unavailable."}), 503
     try:
-        start_lat = float(request.args.get('lat'))
-        start_lon = float(request.args.get('lon'))
-        max_time_min = float(request.args.get('max_time', 30))
+        departure = datetime.now(timezone.utc) + timedelta(seconds=arrival_seconds)
+        places = find_cafes(G, G_DEG, cafe_index, lat, lon, kind, departure)
+    except OverflowError:
+        raise BadRequest("arrival_in_seconds is too large.") from None
+    return jsonify({"status": "success", "places": places})
 
-        result = generate_random_scenic_walk(
-            G=G,
-            start_lat=start_lat,
-            start_lon=start_lon,
-            max_time_minutes=max_time_min,
-            component_map=component_map
-        )
-        return jsonify(result)
-    except Exception as e:
-        print(f"Error in /api/random-scenic-walk: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
 
-    
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    from waitress import serve
+
+    serve(app, host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "5000")))

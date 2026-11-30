@@ -1,0 +1,42 @@
+#sidebar {
+  overflow-y: auto;
+}
+
+.cafe-section {
+  display: grid;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+
+.cafe-section select {
+  border: 1px solid #45475a;
+  border-radius: 6px;
+  padding: 7px;
+  background: #313244;
+  color: #cdd6f4;
+}
+
+.cafe-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.cafe-actions button {
+  flex: 1;
+  padding-inline: 7px;
+}
+
+.cafe-actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+#cafe-results {
+  display: grid;
+  gap: 8px;
+  padding-inline-start: 24px;
+}
+
+#cafe-results a {
+  color: #89b4fa;
+}
