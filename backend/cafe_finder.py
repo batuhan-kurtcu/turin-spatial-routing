@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 from dataclasses import dataclass
 from datetime import timedelta
@@ -8,10 +9,15 @@ import networkx as nx
 import osmnx as ox
 from opening_hours import OpeningHours, ParserError, State
 
+if __package__:
+    from .walking_map import MAX_SNAP_DISTANCE_M
+else:
+    from walking_map import MAX_SNAP_DISTANCE_M
+
 WALKING_SPEED_MPS = 1.25
 MAX_WALK_MINUTES = 8
-MAX_SNAP_DISTANCE_M = 100.0
 TURIN_TIMEZONE = ZoneInfo("Europe/Rome")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -34,26 +40,52 @@ def _parse_hours(expression):
         return None
 
 
+def _catalogue_entries(path):
+    catalogue = json.loads(path.read_text(encoding="utf-8"))
+    if catalogue["type"] != "FeatureCollection" or not isinstance(catalogue["features"], list):
+        raise ValueError("expected a GeoJSON FeatureCollection")
+
+    entries = []
+    for number, feature in enumerate(catalogue["features"], start=1):
+        geometry = feature["geometry"]
+        properties = feature["properties"]
+        lon, lat = geometry["coordinates"]
+        hours = properties.get("opening_hours")
+        if (
+            feature["type"] != "Feature"
+            or geometry["type"] != "Point"
+            or type(lon) not in (int, float)
+            or type(lat) not in (int, float)
+            or not (-180 <= lon <= 180 and -90 <= lat <= 90)
+            or not isinstance(properties["name"], str)
+            or not isinstance(properties["category"], str)
+            or not isinstance(properties["aperitivo"], bool)
+            or (hours is not None and not isinstance(hours, str))
+        ):
+            raise ValueError(f"invalid café entry {number}")
+        entries.append(((lon, lat), properties))
+    return entries
+
+
 def load_cafe_index(path, coordinate_graph):
     try:
-        features = json.loads(path.read_text(encoding="utf-8"))["features"]
-    except FileNotFoundError:
+        entries = _catalogue_entries(path)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        logger.warning("Café catalogue %s is unavailable: %s", path, error)
         return None
-    if not features:
+    if not entries:
         return {}
 
-    points = [feature["geometry"]["coordinates"] for feature in features]
     nodes, distances = ox.distance.nearest_nodes(
         coordinate_graph,
-        X=[point[0] for point in points],
-        Y=[point[1] for point in points],
+        X=[point[0] for point, _ in entries],
+        Y=[point[1] for point, _ in entries],
         return_dist=True,
     )
     index = {}
-    for feature, (lon, lat), node, distance in zip(features, points, nodes, distances):
+    for ((lon, lat), properties), node, distance in zip(entries, nodes, distances):
         if distance > MAX_SNAP_DISTANCE_M:
             continue
-        properties = feature["properties"]
         cafe = Cafe(
             name=properties["name"],
             category=properties["category"],

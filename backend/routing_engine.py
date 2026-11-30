@@ -7,6 +7,11 @@ from typing import Dict, Any, Tuple, Optional
 
 import networkx as nx
 
+if __package__:
+    from .walking_map import snap_route_nodes
+else:
+    from walking_map import snap_route_nodes
+
 #------------------------------
 
 # Helper and geometry functions
@@ -319,12 +324,11 @@ def get_route_from_coords(
     mode: str = "scenic",
     component_map: Optional[Dict[Any, int]] = None,
     coordinate_graph: Optional[nx.Graph] = None,
+    coverage_bounds=None,
 ) -> Dict[str, Any]:
-    import osmnx as ox
-
     G_deg = _coordinate_graph(G, coordinate_graph)
-    start_node, target_node = ox.distance.nearest_nodes(
-        G_deg, X=[start_lon, end_lon], Y=[start_lat, end_lat]
+    start_node, target_node = snap_route_nodes(
+        G_deg, (("start", start_lat, start_lon), ("destination", end_lat, end_lon)), coverage_bounds,
     )
     if start_node == target_node:
         return {
@@ -371,11 +375,10 @@ def generate_scenic_loops(
     walking_speed_mps: float = 1.25,
     component_map: Optional[Dict[Any, int]] = None,
     coordinate_graph: Optional[nx.Graph] = None,
+    coverage_bounds=None,
 ) -> Dict[str, Any]:
-    import osmnx as ox
-
     G_deg = _coordinate_graph(G, coordinate_graph)
-    start_node = ox.distance.nearest_nodes(G_deg, X=start_lon, Y=start_lat)
+    (start_node,) = snap_route_nodes(G_deg, (("start", start_lat, start_lon),), coverage_bounds)
     max_time_seconds = max_time_minutes * 60.0
     outbound_budget = max_time_seconds * 0.45
 
@@ -432,12 +435,11 @@ def generate_random_scenic_walk(
     walking_speed_mps: float = 1.25,
     component_map: Optional[Dict[Any, int]] = None,
     coordinate_graph: Optional[nx.Graph] = None,
+    coverage_bounds=None,
 ) -> Dict[str, Any]:
     """Generates a random one-way scenic walk terminating at a scenic target node."""
-    import osmnx as ox
-
     G_deg = _coordinate_graph(G, coordinate_graph)
-    start_node = ox.distance.nearest_nodes(G_deg, X=start_lon, Y=start_lat)
+    (start_node,) = snap_route_nodes(G_deg, (("start", start_lat, start_lon),), coverage_bounds)
     max_time_seconds = max_time_minutes * 60.0
 
     # 1. Find nodes reachable near target walk duration (between 70% and 100% of max time)
