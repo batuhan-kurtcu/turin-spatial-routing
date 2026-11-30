@@ -3,29 +3,34 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import osmnx as ox
 from flask import Flask, jsonify, request
 from werkzeug.exceptions import BadRequest
 
 if __package__:
     from .cafe_finder import find_cafes, load_cafe_index
+    from .graph_artifact import GraphArtifactError, load_routing_graph
     from .routing_engine import (
         build_component_map, generate_random_scenic_walk, generate_scenic_loops, get_route_from_coords,
     )
+    from .walking_map import TURIN_BOUNDS, OutsideCoverage
 else:
     from cafe_finder import find_cafes, load_cafe_index
+    from graph_artifact import GraphArtifactError, load_routing_graph
     from routing_engine import (
         build_component_map, generate_random_scenic_walk, generate_scenic_loops, get_route_from_coords,
     )
+    from walking_map import TURIN_BOUNDS, OutsideCoverage
 
 ROOT = Path(__file__).resolve().parents[1]
 app = Flask(__name__, static_folder=str(ROOT / "frontend"), static_url_path="")
 
-GRAPH_PATH = ROOT / "data" / "turin_scenic_scored.graphml"
-
 print("📦 Loading pre-scored graph from disk...")
-G = ox.load_graphml(GRAPH_PATH)
-G_DEG = G if G.graph.get("crs") == "EPSG:4326" else ox.project_graph(G, to_crs="EPSG:4326")
+try:
+    G, G_DEG = load_routing_graph()
+except GraphArtifactError as error:
+    if __name__ == "__main__":
+        raise SystemExit(str(error)) from None
+    raise
 component_map = build_component_map(G)
 cafe_index = load_cafe_index(ROOT / "data" / "turin_cafes.geojson", G_DEG)
 print("🚀 Server ready!")
@@ -67,6 +72,17 @@ def bad_request(error):
     return jsonify({"status": "error", "message": error.description}), 400
 
 
+@app.errorhandler(OutsideCoverage)
+def outside_coverage(error):
+    return jsonify({
+        "status": "out_of_coverage",
+        "reason": error.reason,
+        "point": error.point,
+        "bounds": TURIN_BOUNDS,
+        "message": str(error),
+    }), 422
+
+
 @app.errorhandler(500)
 def internal_error(_error):
     return jsonify({"status": "error", "message": "The routing server encountered an error."}), 500
@@ -95,6 +111,7 @@ def compute_route():
         mode=mode,
         component_map=component_map,
         coordinate_graph=G_DEG,
+        coverage_bounds=TURIN_BOUNDS,
     )
     return jsonify(result)
 
@@ -109,6 +126,7 @@ def get_scenic_loop():
         max_time_minutes=_duration("max_time", 30.0, seconds_per_unit=60),
         component_map=component_map,
         coordinate_graph=G_DEG,
+        coverage_bounds=TURIN_BOUNDS,
     )
     return jsonify(result)
 
@@ -123,6 +141,7 @@ def get_random_scenic_walk():
         max_time_minutes=_duration("max_time", 30.0, seconds_per_unit=60),
         component_map=component_map,
         coordinate_graph=G_DEG,
+        coverage_bounds=TURIN_BOUNDS,
     )
     return jsonify(result)
 
