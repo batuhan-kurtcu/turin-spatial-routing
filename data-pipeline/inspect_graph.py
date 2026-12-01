@@ -50,6 +50,7 @@ def generate_inspection_map(output_path=INSPECTION_MAP_PATH, *, graph_path=SCORE
         tooltip=folium.GeoJsonTooltip(
             fields=["name", "highway", "scenic_score", "edge"],
             aliases=["Street:", "Type:", "Scenic Score:", "Edge:"],
+            style="white-space: nowrap;",
         ),
         style_function=lambda feature: {
             "color": get_score_color(feature["properties"]["scenic_score"]),
